@@ -41,6 +41,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y swig
       - name: Build debug APK
+        env:
+          OVERRIDE_VERSION_NAME: "5.22.3.0"
         # Proton's include-core-build plugin must use its public GitHub repo, not internal GitLab.
         run: env -u CI ./gradlew --no-daemon :app:assembleProductionVanillaOpenSourceDebug -PappId=ch.protonvpn.android.mcp -PnoLeakCanary
       - uses: actions/upload-artifact@v4
