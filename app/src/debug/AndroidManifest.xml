@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="com.protonvpn.android.mcp.McpBridgeActivity"
+            android:exported="true"
+            android:label="Proton VPN MCP (debug)" />
+    </application>
+</manifest>
