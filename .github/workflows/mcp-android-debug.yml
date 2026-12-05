@@ -35,6 +35,8 @@ jobs:
         run: |
           python -m pip install -r tools/proton-vpn-mcp/requirements.txt pytest
           python -m pytest -q tools/proton-vpn-mcp
+      - name: Verify native MCP HTTP and SSE
+        run: ./gradlew --no-daemon -p tools/proton-vpn-mcp-jvm test
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
@@ -44,12 +46,11 @@ jobs:
           sdkmanager 'platforms;android-36' 'ndk;28.1.13356709' 'cmake;3.22.1' "build-tools;$APK_VERIFY_BUILD_TOOLS"
           sudo apt-get update -qq
           sudo apt-get install -y swig
-      - name: Build debug APK and test MCP HTTP server
+      - name: Build debug APK
         # Unset CI so include-core-build uses public GitHub, not internal GitLab.
         run: |
           env -u CI -u DEBUG_KEYSTORE_FILE ./gradlew --no-daemon -PappId="$APK_APP_ID" -PnoLeakCanary \
-            :app:assembleProductionVanillaOpenSourceDebug \
-            :app:testProductionVanillaOpenSourceDebugUnitTest --tests 'com.protonvpn.app.mcp.McpHttpServerTests'
+            :app:assembleProductionVanillaOpenSourceDebug
       - name: Build optimized release APK (runner debug key; no release secrets)
         # Both build types use signingConfigs.debug. This is not a distribution signing identity.
         run: |

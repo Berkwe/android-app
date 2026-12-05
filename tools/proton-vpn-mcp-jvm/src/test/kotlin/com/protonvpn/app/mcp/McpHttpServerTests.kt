@@ -19,7 +19,6 @@
 
 package com.protonvpn.app.mcp
 
-import android.app.Application
 import com.protonvpn.android.mcp.McpHttpServer
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -37,12 +36,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
-@RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class, manifest = Config.NONE, sdk = [31])
 class McpHttpServerTests {
 
     @Test
