@@ -28,7 +28,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -112,9 +112,27 @@ class McpHttpServerTests {
         assertTrue(calls.isEmpty())
     }
 
+    @Test
+    fun `subscribed clients receive a resource update over GET SSE`() = withServer { endpoint, calls ->
+        val uri = "protonvpn://status"
+        endpoint.initialize()
+        endpoint.post("resources/subscribe", id = 2, params = JSONObject().put("uri", uri)).rpcResult(2)
+        endpoint.subscribe { read ->
+            // The StateFlow first emits the cached state; a second emission is a real update.
+            assertEquals(uri, read().getJSONObject("params").getString("uri"))
+            endpoint.status.value = JSONObject().put("state", "connected")
+            val update = read()
+            assertEquals("notifications/resources/updated", update.getString("method"))
+            assertEquals(uri, update.getJSONObject("params").getString("uri"))
+        }
+        val contents = endpoint.post("resources/read", id = 3, params = JSONObject().put("uri", uri))
+            .rpcResult(3).getJSONArray("contents")
+        assertEquals("connected", JSONObject(contents.getJSONObject(0).getString("text")).getString("state"))
+        assertTrue(calls.isEmpty())
+    }
+
     private fun assertToolPayload(payload: JSONObject) {
-        assertTrue(payload.getBoolean("ok"))
-        assertEquals("CH", payload.getJSONObject("data").getString("country"))
+        assertEquals("CH", payload.getString("country"))
     }
 
     private fun withServer(block: (Endpoint, Collection<DispatchCall>) -> Unit) = runBlocking {
@@ -124,6 +142,7 @@ class McpHttpServerTests {
             it.bind(InetSocketAddress(LOOPBACK, 0))
             it.localPort
         }
+        val status = MutableStateFlow(JSONObject().put("state", "disconnected"))
         val server = McpHttpServer(
             port,
             TOKEN,
@@ -131,13 +150,13 @@ class McpHttpServerTests {
                 calls.add(DispatchCall(action, args.optString("country"), args.optInt("limit", -1)))
                 JSONObject().put("ok", true).put("data", JSONObject().put("country", args.optString("country")))
             },
-            flowOf(JSONObject().put("state", "disconnected")),
+            status,
         )
         val ready = CompletableDeferred<Unit>()
         val worker = launch(Dispatchers.IO) { server.run { ready.complete(Unit) } }
         try {
             withTimeout(TIMEOUT_MS.toLong()) { ready.await() }
-            block(Endpoint(port), calls)
+            block(Endpoint(port, status), calls)
         } finally {
             server.close()
             worker.cancel()
@@ -146,7 +165,7 @@ class McpHttpServerTests {
 
     private data class DispatchCall(val action: String, val country: String, val limit: Int)
 
-    private class Endpoint(val port: Int) {
+    private class Endpoint(val port: Int, val status: MutableStateFlow<JSONObject>) {
         private var sessionId: String? = null
         private var protocolVersion: String? = null
 
@@ -164,6 +183,24 @@ class McpHttpServerTests {
             protocolVersion = result.getString("protocolVersion")
             assertEquals(202, post("notifications/initialized").status)
             return result
+        }
+
+        fun subscribe(block: (() -> JSONObject) -> Unit) = Socket().use { socket ->
+            socket.connect(InetSocketAddress(LOOPBACK, port), TIMEOUT_MS)
+            socket.soTimeout = TIMEOUT_MS
+            val request = "GET /mcp HTTP/1.1\r\nHost: $LOOPBACK:$port\r\n" +
+                "Accept: text/event-stream\r\nAuthorization: Bearer $TOKEN\r\n" +
+                "Mcp-Session-Id: ${checkNotNull(sessionId)}\r\n" +
+                "MCP-Protocol-Version: ${checkNotNull(protocolVersion)}\r\n\r\n"
+            socket.getOutputStream().apply { write(request.toByteArray(Charsets.US_ASCII)); flush() }
+            socket.getInputStream().bufferedReader(Charsets.UTF_8).use { reader ->
+                val response = checkNotNull(reader.readLine())
+                assertEquals("200", response.split(' ', limit = 3)[1])
+                block {
+                    val line = generateSequence { reader.readLine() }.first { it.startsWith("data: ") }
+                    JSONObject(line.removePrefix("data: "))
+                }
+            }
         }
 
         // Use a plain socket so the JVM HTTP client cannot rewrite the Host header or use a proxy.

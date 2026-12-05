@@ -85,13 +85,25 @@ internal class McpJsonReader(private val source: String) {
         val result = StringBuilder()
         while (position < source.length) {
             when (val char = source[position++]) {
-                '"' -> return result.toString()
+                '"' -> return result.toString().also(::checkSurrogates)
                 '\\' -> result.append(escapedChar())
                 in '\u0000'..'\u001f' -> malformed()
                 else -> result.append(char)
             }
         }
         malformed()
+    }
+
+    private fun checkSurrogates(text: String) {
+        var index = 0
+        while (index < text.length) {
+            val char = text[index++]
+            if (char.isHighSurrogate()) {
+                if (index == text.length || !text[index++].isLowSurrogate()) malformed()
+            } else if (char.isLowSurrogate()) {
+                malformed()
+            }
+        }
     }
 
     private fun escapedChar(): Char {

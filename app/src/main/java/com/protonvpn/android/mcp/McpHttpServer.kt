@@ -118,14 +118,14 @@ class McpHttpServer(
             listener.closeQuietly()
             listener = null
             sessions.clear()
-            sockets.toList()
+            sockets.toList().also { sockets.clear() }
         }
         toClose.forEach { it.closeQuietly() }
     }
 
     private suspend fun serve(socket: Socket) = coroutineScope {
         // Socket SO_TIMEOUT covers reads only. Closing from another coroutine also bounds writes.
-        val watchdog = launch {
+        val watchdog = launch(Dispatchers.Default) {
             delay(MAX_CONNECTION_MS)
             socket.closeQuietly()
         }
@@ -225,6 +225,7 @@ class McpHttpServer(
                 } catch (_: CharacterCodingException) {
                     return output.respondJson(HttpStatus.BAD_REQUEST, mcpError(null, -32700, "Parse error"))
                 }
+                if (session != null && findSession(session.id) !== session) return output.respond(HttpStatus.NOT_FOUND)
                 val reply = withTimeoutOrNull(MAX_RPC_MS) {
                     protocol.handle(body, declaredVersion, session, ::createSession)
                 } ?: return output.respond(HttpStatus.GATEWAY_TIMEOUT)
@@ -276,10 +277,11 @@ class McpHttpServer(
 
     private suspend fun stream(output: OutputStream, session: McpSession) = coroutineScope {
         output.writeHead(HttpStatus.OK, "Content-Type: text/event-stream\r\n")
-        output.sendSse("retry: 3000\n: connected\n\n")
+        output.sendSse("retry: $STREAM_RETRY_MS\n: connected\n\n")
         val updates = Channel<Unit>(Channel.CONFLATED)
         val watcher = launch {
-            status.map(JSONObject::toString).distinctUntilChanged().conflate().collect {
+            // A fresh stream can invalidate a subscribed cache, but there is no event replay.
+            status.map { it.toString() }.distinctUntilChanged().conflate().collect {
                 if (session.subscribed) updates.trySend(Unit)
             }
         }
@@ -295,6 +297,7 @@ class McpHttpServer(
                     }
                 }
             }
+            output.sendSse("retry: $STREAM_RETRY_MS\n\n")
         } finally {
             watcher.cancel()
         }
@@ -440,6 +443,7 @@ class McpHttpServer(
         const val MAX_STREAM_MS = 60000L
         const val MAX_CONNECTION_MS = 75000L
         const val HEARTBEAT_MS = 10000L
+        const val STREAM_RETRY_MS = 3000L
         const val MIN_UPDATE_INTERVAL_MS = 500L
         const val MAX_CONNECTIONS = 12
         const val MAX_STREAMS = 4

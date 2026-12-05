@@ -179,19 +179,20 @@ internal class McpProtocol(
         toolResult(JSONObject().put("error", code), version, isError = true)
 
     private fun toolResult(payload: JSONObject, version: String, isError: Boolean): JSONObject {
-        val text = payload.toString().takeIf { it.length <= MAX_TOOL_TEXT_CHARS }
-            ?: return JSONObject().put("isError", true).put("content", JSONArray().put(
-                JSONObject().put("type", "text").put("text", "{\"error\":\"result_too_large\"}")
-            ))
-        val result = JSONObject().put("isError", isError)
+        val serialized = payload.toString()
+        val tooLarge = serialized.length > MAX_TOOL_TEXT_CHARS
+        val content = if (tooLarge) JSONObject().put("error", "result_too_large") else payload
+        val text = if (tooLarge) content.toString() else serialized
+        val result = JSONObject().put("isError", isError || tooLarge)
             .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", text)))
-        if (version != BATCH_MCP_VERSION) result.put("structuredContent", payload)
+        if (version != BATCH_MCP_VERSION) result.put("structuredContent", content)
         return result
     }
 
     private suspend fun readResource(params: JSONObject): JSONObject {
         checkUri(params)
         val snapshot = status.first().toString()
+        if (snapshot.length > MAX_TOOL_TEXT_CHARS) throw RpcError(-32603, "Resource exceeds response limit")
         return JSONObject().put("contents", JSONArray().put(JSONObject().put("uri", VPN_STATUS_URI)
             .put("mimeType", "application/json").put("text", snapshot)))
     }

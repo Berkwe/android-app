@@ -51,12 +51,20 @@ pressure). Enable app notifications to see the ongoing notification and use
 Android's battery optimization settings only if needed on your device. The
 server does not auto-start after a reboot or request blanket Doze exemption.
 
-MCP resource notifications are useful only while the client maintains a live,
+The status resource is `protonvpn://status`. MCP resource notifications are useful only while the client maintains a live,
 authenticated SSE connection and supports subscription. A VPN state notification
 is not a command to start a model turn; Agora must explicitly support such a
 trigger. On reconnection, read the current state instead of assuming that no
 updates were missed. State comes from Proton VPN, not an external IP or socket
 reachability check.
+
+## APK artifacts
+
+The fork workflow builds separate debug and optimized release artifacts. Both
+are signed with the runner's test key, **not** with Proton's release key or a
+persistent distribution identity. An Android install from a prior CI run may
+need a migration because of signature mismatch. Do not uninstall a prior build
+unless you accept losing its local settings and sign-in session.
 
 ## Follow-up ideas
 
