@@ -159,10 +159,10 @@ class McpBridgeActivity : ComponentActivity() {
                             onClick = {
                                 serviceCommand {
                                     if (active != null || busy) {
-                                        McpForegroundService.stop(this)
+                                        McpForegroundService.stop(this@McpBridgeActivity)
                                     } else if (port != null) {
                                         preferences.edit().putInt("port", port).apply()
-                                        McpForegroundService.start(this, port)
+                                        McpForegroundService.start(this@McpBridgeActivity, port)
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                             !isNotificationPermissionGranted() &&
                                             !preferences.getBoolean("notification_permission_requested", false)
@@ -192,7 +192,7 @@ class McpBridgeActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth(),
                             enabled = active != null,
                             onClick = {
-                                active?.let { serviceCommand { McpForegroundService.rotateToken(this, it.port) } }
+                                active?.let { serviceCommand { McpForegroundService.rotateToken(this@McpBridgeActivity, it.port) } }
                             },
                         ) { Text(stringResource(R.string.mcp_rotate_token)) }
                         Text(stringResource(R.string.mcp_token_hint), style = ProtonTheme.typography.defaultSmallWeak)
