@@ -61,6 +61,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.protonvpn.android.BuildConfig
 import com.protonvpn.android.R
 import com.protonvpn.android.base.ui.LabelBadge
 import com.protonvpn.android.base.ui.ProtonVpnPreview
@@ -236,6 +237,14 @@ fun SettingsRoute(
                 onWidgetClick = {
                     viewModel.onWidgetSettingClick()
                 },
+                onMcpSettingsClick = if (BuildConfig.DEBUG) {
+                    {
+                        context.startActivity(Intent().setClassName(
+                            context,
+                            "com.protonvpn.android.mcp.McpBridgeActivity"
+                        ))
+                    }
+                } else null,
                 onDebugToolsClick = {
                     onNavigateToSubSetting(SubSettingsScreen.Type.DebugTools)
                 }
@@ -275,6 +284,7 @@ fun SettingsView(
     onRateUsClick: () -> Unit,
     onThirdPartyLicensesClick: () -> Unit,
     onDebugToolsClick: () -> Unit,
+    onMcpSettingsClick: (() -> Unit)? = null,
 ) {
     CollapsibleToolbarScaffold(
         titleResId = R.string.settings_title,
@@ -385,6 +395,13 @@ fun SettingsView(
                     title = stringResource(id = R.string.settings_widget_title),
                     onClick = onWidgetClick
                 )
+                if (onMcpSettingsClick != null) {
+                    SettingRowWithIcon(
+                        icon = CoreR.drawable.ic_proton_code,
+                        title = stringResource(R.string.mcp_settings_title),
+                        onClick = onMcpSettingsClick,
+                    )
+                }
             }
             Category(
                 modifier = horizontalItemPadding,

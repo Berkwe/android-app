@@ -2,7 +2,7 @@
     <application>
         <activity
             android:name="com.protonvpn.android.mcp.McpBridgeActivity"
-            android:exported="true"
-            android:label="Proton VPN MCP (debug)" />
+            android:exported="false"
+            android:label="@string/mcp_settings_title" />
     </application>
 </manifest>

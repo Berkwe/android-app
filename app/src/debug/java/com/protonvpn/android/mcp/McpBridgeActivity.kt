@@ -19,290 +19,141 @@
 
 package com.protonvpn.android.mcp
 
-import android.net.VpnService
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Build
 import android.os.Bundle
-import android.util.Base64
+import android.os.PersistableBundle
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.lifecycle.lifecycleScope
-import com.protonvpn.android.appconfig.AppConfig
-import com.protonvpn.android.auth.data.hasAccessToServer
-import com.protonvpn.android.auth.usecase.CurrentUser
-import com.protonvpn.android.models.config.TransmissionProtocol
-import com.protonvpn.android.models.config.VpnProtocol
-import com.protonvpn.android.models.vpn.usecase.GetSmartProtocols
-import com.protonvpn.android.redesign.CountryId
-import com.protonvpn.android.redesign.recents.data.SettingsOverrides
-import com.protonvpn.android.redesign.recents.data.toData
-import com.protonvpn.android.redesign.recents.usecases.GetIntentAvailability
-import com.protonvpn.android.redesign.vpn.ConnectIntent
-import com.protonvpn.android.redesign.vpn.ui.ConnectIntentAvailability
-import com.protonvpn.android.servers.Server
-import com.protonvpn.android.servers.ServerManager2
-import com.protonvpn.android.settings.data.EffectiveCurrentUserSettings
-import com.protonvpn.android.vpn.ConnectTrigger
-import com.protonvpn.android.vpn.DisconnectTrigger
-import com.protonvpn.android.vpn.ProtocolSelection
-import com.protonvpn.android.vpn.VpnConnectionManager
-import com.protonvpn.android.vpn.VpnStatusProviderUI
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.protonvpn.android.R
+import com.protonvpn.android.base.ui.ProtonOutlinedButton
+import com.protonvpn.android.base.ui.ProtonSolidButton
+import com.protonvpn.android.base.ui.theme.VpnTheme
+import com.protonvpn.android.base.ui.theme.enableEdgeToEdgeVpn
+import com.protonvpn.android.redesign.base.ui.ProtonOutlinedTextField
+import com.protonvpn.android.redesign.settings.ui.BasicSubSetting
 import dagger.hilt.android.AndroidEntryPoint
-import java.io.BufferedReader
-import java.io.IOException
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Locale
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import org.json.JSONArray
-import org.json.JSONException
-import org.json.JSONObject
+import me.proton.core.compose.theme.ProtonTheme
+import me.proton.core.compose.theme.defaultNorm
+import me.proton.core.compose.theme.defaultSmallWeak
 
 @AndroidEntryPoint
 class McpBridgeActivity : ComponentActivity() {
-    @Inject lateinit var connection: VpnConnectionManager
-    @Inject lateinit var vpnStatus: VpnStatusProviderUI
-    @Inject lateinit var servers: ServerManager2
-    @Inject lateinit var currentUser: CurrentUser
-    @Inject lateinit var settings: EffectiveCurrentUserSettings
-    @Inject lateinit var availability: GetIntentAvailability
-    @Inject lateinit var smartProtocols: GetSmartProtocols
-    @Inject lateinit var appConfig: AppConfig
-
-    private var listener: ServerSocket? = null
-    private var worker: Job? = null
-    private lateinit var message: TextView
+    @Inject lateinit var bridge: McpBridge
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdgeVpn()
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        message = TextView(this).apply {
-            text = "Allow a local MCP client to control this VPN until you stop the bridge or close this screen."
-        }
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
-            addView(message)
-            addView(Button(context).apply {
-                text = "Enable local MCP control"
-                setOnClickListener { startBridge() }
-            })
-            addView(Button(context).apply {
-                text = "Stop MCP control"
-                setOnClickListener { stopBridge() }
-            })
-        })
-    }
-
-    private fun startBridge() {
-        if (listener != null) return
-        val token = randomChallenge()
-        val socket = ServerSocket()
-        try {
-            socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 38647), 4)
-        } catch (_: IOException) {
-            socket.close()
-            message.text = "Cannot open the local MCP port."
-            return
-        }
-        listener = socket
-        message.text = "MCP local bridge is enabled. Pairing token (keep private):\n$token"
-        worker = lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                while (currentCoroutineContext().isActive) {
-                    val client = socket.accept()
-                    client.use {
-                        try {
-                            client.soTimeout = 2000
-                            val challenge = randomChallenge()
-                            val output = client.getOutputStream()
-                            output.write((JSONObject().put("challenge", challenge).toString() + "\n").toByteArray())
-                            val line = client.getInputStream().bufferedReader(Charsets.UTF_8).readRequest()
-                            val payload = handle(line, token, challenge).toString()
-                            val response = JSONObject().put("payload", payload)
-                                .put("mac", authenticate(token, "response", challenge, payload))
-                            output.write((response.toString() + "\n").toByteArray())
-                        } catch (_: IOException) {
-                            // A single disconnected or malformed client cannot stop the listener.
+        val preferences = getSharedPreferences("mcp_ui", MODE_PRIVATE)
+        setContent {
+            VpnTheme {
+                val state by bridge.state.collectAsStateWithLifecycle()
+                val active = state as? McpBridge.State.Running
+                val busy = state == McpBridge.State.Starting
+                var input by remember {
+                    mutableStateOf(TextFieldValue(preferences.getInt("port", 38647).toString()))
+                }
+                val port = input.text.toIntOrNull()?.takeIf { it in 1024..65535 }
+                val address = "127.0.0.1:${active?.port ?: port ?: "—"}"
+                val snackbar = remember { SnackbarHostState() }
+                val scope = rememberCoroutineScope()
+                val copied = stringResource(R.string.mcp_copied)
+                fun copy(label: String, value: String, sensitive: Boolean = false) {
+                    val item = ClipData.newPlainText(label, value)
+                    if (sensitive) {
+                        item.description.extras = PersistableBundle().apply {
+                            putBoolean("android.content.extra.IS_SENSITIVE", true)
                         }
                     }
+                    getSystemService(ClipboardManager::class.java)?.setPrimaryClip(item) ?: return
+                    if (Build.VERSION.SDK_INT < 33) scope.launch { snackbar.showSnackbar(copied) }
                 }
-            } catch (_: IOException) {
-                // Closing the listener releases accept().
-            } finally {
-                socket.close()
-                lifecycleScope.launch {
-                    if (listener === socket) stopBridge()
+                BasicSubSetting(
+                    title = stringResource(R.string.mcp_settings_title),
+                    onClose = ::finish,
+                    snackbarHostState = snackbar,
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Text(stringResource(R.string.mcp_help), style = ProtonTheme.typography.defaultSmallWeak)
+                        Text(
+                            stringResource(when (state) {
+                                McpBridge.State.Off -> R.string.mcp_off
+                                McpBridge.State.Starting -> R.string.mcp_starting
+                                McpBridge.State.Failed -> R.string.mcp_failed
+                                is McpBridge.State.Running -> R.string.mcp_running
+                            }),
+                            style = ProtonTheme.typography.defaultNorm,
+                        )
+                        ProtonOutlinedTextField(
+                            modifier = Modifier.fillMaxWidth(),
+                            value = input,
+                            onValueChange = { if (it.text.length <= 5 && it.text.all { c -> c in '0'..'9' }) input = it },
+                            labelText = stringResource(R.string.mcp_port),
+                            enabled = active == null && !busy,
+                            isError = port == null,
+                            errorText = stringResource(R.string.mcp_port_range),
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        )
+                        ProtonSolidButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = active != null || busy || port != null,
+                            onClick = {
+                                if (active != null || busy) bridge.stop()
+                                else if (port != null) {
+                                    preferences.edit().putInt("port", port).apply()
+                                    bridge.start(port)
+                                }
+                            },
+                        ) { Text(stringResource(if (active != null || busy) R.string.mcp_stop else R.string.mcp_start)) }
+                        Text(stringResource(R.string.mcp_address, address), style = ProtonTheme.typography.defaultNorm)
+                        ProtonOutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = active != null || port != null,
+                            onClick = { copy(getString(R.string.mcp_copy_address), address) },
+                        ) { Text(stringResource(R.string.mcp_copy_address)) }
+                        ProtonOutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = active != null,
+                            onClick = { active?.let { copy(getString(R.string.mcp_copy_token), it.token, true) } },
+                        ) { Text(stringResource(R.string.mcp_copy_token)) }
+                        ProtonOutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = active != null,
+                            onClick = { active?.let { bridge.rotateToken(it.port) } },
+                        ) { Text(stringResource(R.string.mcp_rotate_token)) }
+                        Text(stringResource(R.string.mcp_adapter_hint), style = ProtonTheme.typography.defaultSmallWeak)
+                    }
                 }
             }
         }
-    }
-
-    private fun stopBridge() {
-        worker?.cancel()
-        listener?.close()
-        listener = null
-        message.text = "MCP local bridge is off."
-    }
-
-    override fun onDestroy() {
-        stopBridge()
-        super.onDestroy()
-    }
-
-    private suspend fun handle(line: String, token: String, challenge: String): JSONObject = try {
-        val envelope = JSONObject(line)
-        val payload = envelope.getString("payload")
-        val candidate = envelope.getString("mac")
-        val expected = authenticate(token, "request", challenge, payload)
-        if (!MessageDigest.isEqual(expected.toByteArray(), candidate.toByteArray())) {
-            failure("unauthorized")
-        } else {
-            val request = JSONObject(payload)
-            val data = withTimeout(7000) {
-                withContext(Dispatchers.Main.immediate) {
-                    dispatch(request.getString("action"), request.getJSONObject("args"))
-                }
-            }
-            JSONObject().put("ok", true).put("data", data)
-        }
-    } catch (_: TimeoutCancellationException) {
-        failure("request_timed_out")
-    } catch (_: JSONException) {
-        failure("invalid_request")
-    } catch (error: RequestError) {
-        failure(error.message ?: "invalid_request")
-    } catch (error: CancellationException) {
-        throw error
-    } catch (_: Exception) {
-        failure("internal_error")
-    }
-
-    private suspend fun dispatch(action: String, args: JSONObject): JSONObject = when (action) {
-        "status" -> vpnStatus.uiStatus.value.let { status ->
-            JSONObject().put("state", status.state.name.lowercase(Locale.ROOT))
-                .put("server", status.server?.let(::serverData) ?: JSONObject.NULL)
-                .put("protocol", status.connectionParams?.protocolSelection?.apiName ?: JSONObject.NULL)
-        }
-        "list_servers" -> listServers(args)
-        "connect" -> connect(args)
-        "disconnect" -> {
-            connection.disconnect(DisconnectTrigger.QuickConnect("MCP"))
-            JSONObject().put("accepted", true)
-        }
-        "settings" -> settings.effectiveSettings.first().let { effective ->
-            JSONObject().put("protocol", effective.protocol.apiName).put(
-                "split_tunneling", JSONObject()
-                    .put("enabled", effective.splitTunneling.isEnabled)
-                    .put("mode", effective.splitTunneling.mode.name.lowercase(Locale.ROOT))
-            )
-        }
-        else -> throw RequestError("unknown_action")
-    }
-
-    private suspend fun listServers(args: JSONObject): JSONObject {
-        val country = args.country() ?: throw RequestError("country_required")
-        val limit = args.opt("limit") as? Int ?: throw RequestError("invalid_page")
-        val offset = args.opt("offset") as? Int ?: throw RequestError("invalid_page")
-        if (limit !in 1..100 || offset < 0) throw RequestError("invalid_page")
-        val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
-        val matching = servers.getVpnExitCountry(country.countryCode, false)?.serverList.orEmpty()
-            .filter { it.online && user.hasAccessToServer(it) }
-            .sortedWith(compareBy({ it.load }, { it.serverId }))
-        val page = matching.drop(offset).take(limit)
-        val next = (offset + page.size).takeIf { page.isNotEmpty() && it < matching.size }
-        return JSONObject().put("servers", JSONArray(page.map(::serverData)))
-            .put("next_offset", next ?: JSONObject.NULL)
-    }
-
-    private suspend fun connect(args: JSONObject): JSONObject {
-        val country = args.country()
-        val serverId = args.optionalString("server_id")
-        if (country != null && serverId != null) throw RequestError("choose_country_or_server")
-        val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
-        val protocol = when (args.optionalString("protocol")) {
-            null -> null
-            "smart" -> ProtocolSelection.SMART
-            "wireguard-udp" -> ProtocolSelection(VpnProtocol.WireGuard, TransmissionProtocol.UDP)
-            "wireguard-tcp" -> ProtocolSelection(VpnProtocol.WireGuard, TransmissionProtocol.TCP)
-            "stealth" -> ProtocolSelection.STEALTH
-            else -> throw RequestError("invalid_protocol")
-        }
-        if (protocol != null && !protocol.isSupported(appConfig.getFeatureFlags())) {
-            throw RequestError("protocol_unavailable")
-        }
-        val overrides = protocol?.let { SettingsOverrides(it.toData(), null, null, null, null, null) }
-        val target = if (serverId != null) {
-            val server = servers.getServerById(serverId) ?: throw RequestError("server_not_found")
-            if (server.isGatewayServer || server.isSecureCoreServer || !server.online || !user.hasAccessToServer(server)) {
-                throw RequestError("server_unavailable")
-            }
-            ConnectIntent.Server(server.serverId, CountryId(server.exitCountry), emptySet(), settingsOverrides = overrides)
-        } else {
-            ConnectIntent.Fastest.copy(country = country ?: CountryId.fastest, settingsOverrides = overrides)
-        }
-        val available = availability(target, user, settings.protocol.first(), smartProtocols())
-        if (available != ConnectIntentAvailability.ONLINE) {
-            throw RequestError("target_${available.name.lowercase(Locale.ROOT)}")
-        }
-        if (VpnService.prepare(this) != null) throw RequestError("vpn_permission_required")
-        connection.connectInBackground(target, ConnectTrigger.QuickConnect("MCP"))
-        return JSONObject().put("accepted", true)
-    }
-
-    private class RequestError(message: String) : Exception(message)
-
-    private companion object {
-        fun randomChallenge(): String = ByteArray(24).also(SecureRandom()::nextBytes)
-            .let { Base64.encodeToString(it, Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE) }
-
-        fun authenticate(token: String, direction: String, challenge: String, payload: String): String {
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(token.toByteArray(), "HmacSHA256"))
-            return mac.doFinal("$direction:$challenge:$payload".toByteArray())
-                .joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xff) }
-        }
-
-        fun BufferedReader.readRequest(): String = buildString {
-            val deadline = System.nanoTime() + 2_000_000_000L
-            while (length < 4096 && System.nanoTime() < deadline) {
-                val char = read()
-                if (char == '\n'.code) return@buildString
-                if (char == -1) throw IOException("incomplete request")
-                append(char.toChar())
-            }
-            throw IOException("request limit exceeded")
-        }
-
-        fun JSONObject.optionalString(key: String): String? = if (!has(key)) null else
-            (opt(key) as? String)?.takeIf { it.isNotBlank() && it.length <= 128 }
-                ?: throw RequestError("invalid_$key")
-
-        fun JSONObject.country(): CountryId? = optionalString("country")?.let {
-            if (!it.matches(Regex("[A-Za-z]{2}"))) throw RequestError("invalid_country")
-            CountryId(it)
-        }
-
-        fun failure(code: String) = JSONObject().put("ok", false).put("error", code)
-
-        fun serverData(server: Server) = JSONObject().put("server_id", server.serverId)
-            .put("name", server.serverName).put("country", server.exitCountry)
-            .put("city", server.city ?: JSONObject.NULL).put("load", server.load.toDouble())
     }
 }

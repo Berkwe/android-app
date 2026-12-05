@@ -251,3 +251,15 @@ def test_unusable_token(token_file, monkeypatch, state, error):
     monkeypatch.setattr(bridge, "_exchange", exchange)
     with pytest.raises(ToolError, match=error):
         asyncio.run(bridge.vpn_status())
+
+
+def test_custom_port(monkeypatch):
+    monkeypatch.setenv(bridge.PORT_ENV, "45678")
+    assert bridge._configured_port() == 45678
+
+
+@pytest.mark.parametrize("port", ["", "1023", "65536", "1e4", " 38647"])
+def test_invalid_custom_port(monkeypatch, port):
+    monkeypatch.setenv(bridge.PORT_ENV, port)
+    with pytest.raises(bridge.ToolError, match="between 1024 and 65535"):
+        bridge._configured_port()

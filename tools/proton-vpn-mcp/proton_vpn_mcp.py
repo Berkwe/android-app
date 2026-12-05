@@ -15,6 +15,7 @@ from pydantic import Field
 
 HOST = "127.0.0.1"
 PORT = 38647
+PORT_ENV = "PROTON_VPN_MCP_PORT"
 TOKEN_FILE_ENV = "PROTON_VPN_MCP_TOKEN_FILE"
 TIMEOUT_SECONDS = 30
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -79,8 +80,17 @@ def _verify_response(frame: Any, key: bytes, challenge: str) -> Any:
     return _parse_json(payload)
 
 
+def _configured_port() -> int:
+    raw = os.environ.get(PORT_ENV)
+    if raw is None:
+        return PORT
+    if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1024 <= int(raw) <= 65535:
+        raise ToolError(f"Set {PORT_ENV} to a port between 1024 and 65535.")
+    return int(raw)
+
+
 async def _exchange(payload: str, key: bytes) -> Any:
-    reader, writer = await asyncio.open_connection(HOST, PORT, limit=MAX_RESPONSE_BYTES)
+    reader, writer = await asyncio.open_connection(HOST, _configured_port(), limit=MAX_RESPONSE_BYTES)
     try:
         frame = await _read_frame(reader)
         challenge = frame.get("challenge") if isinstance(frame, dict) else None
@@ -107,7 +117,7 @@ async def _call(action: str, args: dict[str, Any]) -> dict[str, Any]:
     except asyncio.TimeoutError:
         raise ToolError("The Android debug socket timed out.") from None
     except OSError:
-        raise ToolError("Could not communicate with the Android debug socket at 127.0.0.1:38647.") from None
+        raise ToolError("Could not communicate with the Android debug socket. Check that the server is running and the port matches.") from None
 
     if isinstance(reply, dict):
         if reply.get("ok") is True and isinstance(reply.get("data"), dict):

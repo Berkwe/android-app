@@ -2,7 +2,7 @@
 
 This Python 3.10+ bridge exposes `vpn_status`, `vpn_list_servers`, `vpn_connect`,
 `vpn_disconnect`, and read-only `vpn_settings` via MCP stdio. The Android debug
-APK must already be running its TCP API at `127.0.0.1:38647`, reachable in the
+APK must already be running its TCP API on IPv4 loopback (default `127.0.0.1:38647`), reachable in the
 bridge's network namespace. The bridge does not listen on any TCP port.
 
 ```sh
@@ -39,20 +39,16 @@ The debug APK is unofficial; use a trusted build and approve Android's normal
 VPN permission from the app before using the bridge. Signing in and performing
 one successful connection from the normal Android UI is the simplest setup.
 
-1. With the debug APK installed, open and sign in to the app normally, then open
-   the MCP debug screen using authorized ADB:
-   ```sh
-   adb shell am start -n ch.protonvpn.android.mcp/com.protonvpn.android.mcp.McpBridgeActivity
-   ```
-2. Tap **Enable local MCP control** on the phone. Put the displayed token in a
-   private file where the stdio bridge runs. Challenge-response HMAC keeps the
-   token off the socket. Use **Stop MCP control** to revoke access; re-enabling
-   generates a new token. Backgrounding the activity does not revoke access.
-   Stopping the bridge does not reverse an already accepted VPN action.
-3. Configure the client to launch the stdio adapter with the absolute script
-   path and token file environment variable above. A bridge in NetHunter must
-   be able to reach Android's IPv4 loopback. For a separate authorized ADB host,
-   `adb forward tcp:38647 tcp:38647` can make the local port reachable.
+1. Sign in to the debug APK and open **Settings → General → MCP settings**.
+   Set the port if needed, then tap **Start server**. No ADB command is required.
+2. Tap **Copy access token** and save it in your private token file. **Copy server
+   address** shows the local address. The server stays on while the app process
+   lives; it does not start automatically after a restart. **Stop server** revokes
+   access; **Generate new token** invalidates the previous token.
+3. Configure the MCP client to launch the stdio adapter. If you changed the port,
+   set `PROTON_VPN_MCP_PORT` to the same number in the adapter environment.
+   The adapter only connects to `127.0.0.1`. On a separate authorized ADB host,
+   forward the chosen port, e.g. `adb forward tcp:38647 tcp:38647`.
 
 Use `vpn_list_servers` to obtain the opaque `server_id` and pass it to
 `vpn_connect`. Connect and disconnect return **accepted**, not completed. Read

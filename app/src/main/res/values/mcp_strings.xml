@@ -1,0 +1,18 @@
+<resources>
+    <string name="mcp_settings_title">MCP settings</string>
+    <string name="mcp_help">Allow a local agent to control Proton VPN. The server stays on when you leave this screen and stops when the app process ends.</string>
+    <string name="mcp_off">Server off</string>
+    <string name="mcp_starting">Starting server…</string>
+    <string name="mcp_running">Server running on this device</string>
+    <string name="mcp_failed">Could not open the port. Try another port.</string>
+    <string name="mcp_port">Local port</string>
+    <string name="mcp_port_range">Enter a port between 1024 and 65535.</string>
+    <string name="mcp_start">Start server</string>
+    <string name="mcp_stop">Stop server</string>
+    <string name="mcp_address">Server address: %1$s</string>
+    <string name="mcp_copy_address">Copy server address</string>
+    <string name="mcp_copy_token">Copy access token</string>
+    <string name="mcp_rotate_token">Generate new token</string>
+    <string name="mcp_copied">Copied</string>
+    <string name="mcp_adapter_hint">This address is for the Proton VPN stdio adapter, not an HTTP MCP URL. Keep the token private. A new token invalidates the old one.</string>
+</resources>
