@@ -32,6 +32,9 @@ jobs:
           python -m pip install -r tools/proton-vpn-mcp/requirements.txt pytest
           python -m pytest -q tools/proton-vpn-mcp
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
       - name: Install Android build dependencies
         run: |
           sdkmanager 'platforms;android-36' 'ndk;28.1.13356709' 'cmake;3.22.1'
