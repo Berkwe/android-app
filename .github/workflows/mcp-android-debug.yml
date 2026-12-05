@@ -31,9 +31,9 @@ jobs:
         run: |
           python -m pip install -r tools/proton-vpn-mcp/requirements.txt pytest
           python -m pytest -q tools/proton-vpn-mcp
-      - name: Set up Android SDK
+      - uses: android-actions/setup-android@v3
+      - name: Install Android build dependencies
         run: |
-          yes | sdkmanager --licenses >/dev/null || test "${PIPESTATUS[1]}" -eq 0
           sdkmanager 'platforms;android-36' 'ndk;28.1.13356709' 'cmake;3.22.1'
           sudo apt-get update -qq
           sudo apt-get install -y swig
