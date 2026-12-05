@@ -61,13 +61,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.protonvpn.android.BuildConfig
 import com.protonvpn.android.R
 import com.protonvpn.android.base.ui.LabelBadge
 import com.protonvpn.android.base.ui.ProtonVpnPreview
 import com.protonvpn.android.base.ui.collectAsEffect
 import com.protonvpn.android.base.ui.largeScreenContentPadding
 import com.protonvpn.android.bugreport.ui.BugReportActivity
+import com.protonvpn.android.mcp.McpBridgeActivity
 import com.protonvpn.android.profiles.data.ProfileColor
 import com.protonvpn.android.profiles.data.ProfileIcon
 import com.protonvpn.android.profiles.ui.nav.ProfileCreationStepTarget
@@ -237,14 +237,9 @@ fun SettingsRoute(
                 onWidgetClick = {
                     viewModel.onWidgetSettingClick()
                 },
-                onMcpSettingsClick = if (BuildConfig.DEBUG) {
-                    {
-                        context.startActivity(Intent().setClassName(
-                            context,
-                            "com.protonvpn.android.mcp.McpBridgeActivity"
-                        ))
-                    }
-                } else null,
+                onMcpSettingsClick = {
+                    context.startActivity(Intent(context, McpBridgeActivity::class.java))
+                },
                 onDebugToolsClick = {
                     onNavigateToSubSetting(SubSettingsScreen.Type.DebugTools)
                 }

@@ -1,21 +1,22 @@
 import asyncio
-import hmac
 import json
-import secrets
-import sys
-from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.shared.memory import create_connected_server_and_client_session
 
 import proton_vpn_mcp as bridge
 
-TOKEN = "mock-secret-token-ş"
-CHALLENGE = "a" * 32
-ACTION = "status"
+TOKEN = "mock-secret-token"
+LEGACY_PROTOCOL = "2025-03-26"
+STATUS = {"name": "vpn_status", "inputSchema": {"type": "object"}}
+CONNECT = {
+    "name": "vpn_connect",
+    "inputSchema": {"type": "object", "properties": {"country": {"type": "string"}}},
+}
 
 
 @pytest.fixture
@@ -27,239 +28,148 @@ def token_file(tmp_path, monkeypatch):
     return path
 
 
-def sign(token, direction, challenge, payload):
-    return hmac.new(token.encode("utf-8"), f"{direction}:{challenge}:{payload}".encode("utf-8"), "sha256").hexdigest()
+def test_mcp_tools_forward_over_authenticated_http(token_file, monkeypatch):
+    monkeypatch.setenv(bridge.PORT_ENV, "41234")
+    monkeypatch.setenv("HTTP_PROXY", "http://example.invalid:3128")
+    calls = []
+    discovered = []
+    initializations = []
 
+    def respond(request):
+        assert request.url == httpx.URL("http://127.0.0.1:41234/mcp")
+        token = token_file.read_text(encoding="utf-8").strip()
+        assert request.headers["authorization"] == f"Bearer {token}"
+        # The mock is a stateless server that does not offer an SSE GET stream.
+        if request.method == "GET":
+            return httpx.Response(405)
+        assert request.method == "POST"
+        assert {"application/json", "text/event-stream"} <= {
+            value.strip() for value in request.headers["accept"].split(",")
+        }
+        assert token.encode("utf-8") not in request.content
+        body = json.loads(request.content)
+        method = body["method"]
+        params = body.get("params") or {}
+        if method != "initialize":
+            assert request.headers["mcp-protocol-version"] == LEGACY_PROTOCOL
+        if method == "initialize":
+            initializations.append(token)
+            result = {
+                "protocolVersion": LEGACY_PROTOCOL,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-android", "version": "1"},
+            }
+        elif method == "notifications/initialized":
+            return httpx.Response(202)
+        elif method == "tools/list":
+            cursor = params.get("cursor")
+            discovered.append(cursor)
+            if cursor is None:
+                result = {"tools": [STATUS], "nextCursor": "page-two"}
+            else:
+                assert cursor == "page-two"
+                result = {"tools": [CONNECT]}
+        else:
+            assert method == "tools/call"
+            calls.append((params["name"], params.get("arguments")))
+            if params["name"] == "vpn_status":
+                result = {
+                    "content": [{"type": "text", "text": "Disconnected"}],
+                    "structuredContent": {"state": "disconnected"},
+                }
+            else:
+                result = {"isError": True, "content": [{"type": "text", "text": "country_unavailable"}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
 
-@asynccontextmanager
-async def mock_api(token_file):
-    requests = []
+    def client_factory(**kwargs):
+        assert kwargs["trust_env"] is False
+        assert kwargs["follow_redirects"] is False
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
 
-    async def handle(reader, writer):
-        try:
-            challenge = secrets.token_urlsafe(24)
-            writer.write((json.dumps({"challenge": challenge}) + "\n").encode("utf-8"))
-            await writer.drain()
-            line = await reader.readline()
-            assert line.endswith(b"\n")
-            frame = json.loads(line.decode("utf-8"))
-            assert set(frame) == {"payload", "mac"}
-            assert TOKEN.encode("utf-8") not in line
-            token = token_file.read_text(encoding="utf-8").strip()
-            payload = frame["payload"]
-            assert frame["mac"] == sign(token, "request", challenge, payload)
-            request = json.loads(payload)
-            assert payload == json.dumps(request, separators=(",", ":"))
-            assert set(request) == {"action", "args"}
-            requests.append(request)
-            server_id = request["args"].get("server_id")
-            response = {"ok": True, "data": {"test": "réponse", "action": request["action"]}}
-            if server_id == "reject":
-                response = {"ok": False, "error": f"No such server ({token})"}
-            response_payload = json.dumps(response, ensure_ascii=False)
-            response_mac = sign(token, "response", challenge, response_payload)
-            if server_id == "forged":
-                # Tamper after signing. Invalid inner JSON must not be parsed.
-                response_payload = "not JSON"
-            response_frame = {"payload": response_payload, "mac": response_mac}
-            writer.write((json.dumps(response_frame, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
-            assert await reader.read() == b""  # Exactly one request on this connection.
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    async with await asyncio.start_server(handle, bridge.HOST, 0) as server:
-        yield server.sockets[0].getsockname()[1], requests
-
-
-def test_stdio_tools_and_socket_protocol(token_file, tmp_path):
-    assert (bridge.HOST, bridge.PORT) == ("127.0.0.1", 38647)
+    monkeypatch.setattr(bridge, "httpx", SimpleNamespace(AsyncClient=client_factory))
 
     async def run():
-        async with mock_api(token_file) as (port, requests):
-            # Only the subprocess in this test uses a dynamically allocated port.
-            params = StdioServerParameters(
-                command=sys.executable,
-                args=["-c", "import sys, proton_vpn_mcp as b; b.PORT = int(sys.argv[1]); b.mcp.run(transport='stdio')", str(port)],
-                cwd=Path(bridge.__file__).parent,
-                env={bridge.TOKEN_FILE_ENV: str(token_file), "PYTHONDONTWRITEBYTECODE": "1"},
-            )
-            log_path = tmp_path / "stderr"
-            with log_path.open("w", encoding="utf-8") as log:
-                async with stdio_client(params, errlog=log) as (read, write):
-                    async with ClientSession(read, write) as session:
-                        await session.initialize()
-                        tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-                        assert set(tools) == {"vpn_status", "vpn_list_servers", "vpn_connect", "vpn_disconnect", "vpn_settings"}
-                        for name in ("vpn_status", "vpn_settings", "vpn_list_servers"):
-                            assert tools[name].annotations.readOnlyHint is True
+        # Run the same server instance used by stdio, with in-memory SDK streams.
+        async with create_connected_server_and_client_session(
+            bridge.server, read_timeout_seconds=timedelta(seconds=5)
+        ) as downstream:
+            listed = await downstream.list_tools()
+            assert [tool.name for tool in listed.tools] == ["vpn_status", "vpn_connect"]
+            assert listed.tools[1].inputSchema == CONNECT["inputSchema"]
+            assert discovered == [None, "page-two"]
+            status = await downstream.call_tool("vpn_status", {})
+            assert not status.isError
+            assert status.content[0].text == "Disconnected"
+            assert status.structuredContent == {"state": "disconnected"}
+            token_file.write_text("rotated-token\n", encoding="utf-8")
+            error = await downstream.call_tool("vpn_connect", {"country": "CH"})
+            assert error.isError
+            assert error.content[0].text == "country_unavailable"
+        assert calls == [("vpn_status", {}), ("vpn_connect", {"country": "CH"})]
+        assert initializations == [TOKEN, TOKEN, "rotated-token"]
 
-                        cases = [
-                            ("status", {}, {}),
-                            ("settings", {}, {}),
-                            ("list_servers", {"country": "ch"}, {"country": "CH", "limit": 30, "offset": 0}),
-                            ("list_servers", {"country": "US", "limit": 100, "offset": 10}, {"country": "US", "limit": 100, "offset": 10}),
-                            ("connect", {"country": "tr", "protocol": "stealth"}, {"country": "TR", "protocol": "stealth"}),
-                            ("connect", {"country": None, "server_id": "CH#1", "protocol": None}, {"server_id": "CH#1"}),
-                            ("connect", {}, {}),
-                            ("connect", {"server_id": "x" * 128}, {"server_id": "x" * 128}),
-                            ("list_servers", {"country": "US", "offset": 2147483647}, {"country": "US", "limit": 30, "offset": 2147483647}),
-                            ("disconnect", {}, {}),
-                        ]
-                        for action, arguments, expected in cases:
-                            result = await session.call_tool(f"vpn_{action}", arguments)
-                            assert not result.isError, result.content
-                            assert result.structuredContent == {"test": "réponse", "action": action}
-                        assert requests == [{"action": action, "args": expected}
-                                            for action, _, expected in cases]
-
-                        invalid = [
-                            ("list_servers", {}),
-                            ("list_servers", {"country": "USA"}),
-                            ("list_servers", {"country": "US", "limit": 0}),
-                            ("list_servers", {"country": "US", "limit": 101}),
-                            ("list_servers", {"country": "US", "offset": -1}),
-                            ("connect", {"country": "US", "server_id": "US#1"}),
-                            ("connect", {"server_id": ""}),
-                            ("connect", {"server_id": "  "}),
-                            ("connect", {"protocol": "unknown"}),
-                            ("connect", {"server_id": "x" * 129}),
-                            ("list_servers", {"country": "US", "offset": 2147483648}),
-                        ]
-                        for action, arguments in invalid:
-                            assert (await session.call_tool(f"vpn_{action}", arguments)).isError
-                        assert len(requests) == len(cases)
-
-                        result = await session.call_tool("vpn_connect", {"server_id": "reject"})
-                        assert result.isError
-                        assert "No such server ([redacted])" in result.content[0].text
-                        assert TOKEN not in result.content[0].text
-                        forged = await session.call_tool("vpn_connect", {"server_id": "forged"})
-                        assert forged.isError
-                        assert "failed authentication" in forged.content[0].text
-                        token_file.write_text("rotated\n", encoding="utf-8")
-                        assert not (await session.call_tool("vpn_status")).isError
-                        assert requests[-1] == {"action": "status", "args": {}}
-            assert TOKEN not in log_path.read_text(encoding="utf-8")
-
-    asyncio.run(asyncio.wait_for(run(), timeout=15))
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
 
 
-@pytest.mark.parametrize(("response", "error"), [
-    (b"", "incomplete"),
-    (b'{"ok":true,"data":{}}', "incomplete"),
-    (b"x" * bridge.MAX_RESPONSE_BYTES + b"\n", "oversized"),
-    (b"\xff\n", "invalid UTF-8 JSON"),
-    (b"oops\n", "invalid UTF-8 JSON"),
-    (b'{"number":NaN}\n', "invalid UTF-8 JSON"),
-])
-def test_invalid_socket_frame(response, error):
-    async def run():
-        reader = asyncio.StreamReader(limit=bridge.MAX_RESPONSE_BYTES)
-        reader.feed_data(response)
-        reader.feed_eof()
-        await bridge._read_frame(reader)
-
-    with pytest.raises(ToolError, match=error):
-        asyncio.run(run())
-
-
-@pytest.mark.parametrize(("payload", "error"), [
-    ('{"ok":true,"data":{"number":NaN}}', "invalid UTF-8 JSON"),
-    ('{"ok":1,"data":{}}', "invalid response envelope"),
-    ('{"ok":true,"data":[]}', "invalid response envelope"),
-    ('{"ok":false,"error":null}', "invalid response envelope"),
-])
-def test_invalid_signed_payload(token_file, monkeypatch, payload, error):
-    async def exchange(_payload, key):
-        frame = {"payload": payload, "mac": sign(TOKEN, "response", CHALLENGE, payload)}
-        return bridge._verify_response(frame, key, CHALLENGE)
-
-    monkeypatch.setattr(bridge, "_exchange", exchange)
-    with pytest.raises(ToolError, match=error):
-        asyncio.run(bridge._call(ACTION, {}))
-
-
-@pytest.mark.parametrize("direction,challenge", [("request", CHALLENGE), ("response", "b" * 32)])
-def test_mac_is_bound_to_challenge_and_direction(direction, challenge):
-    payload = '{"ok":true,"data":{}}'
-    frame = {"payload": payload, "mac": sign(TOKEN, direction, challenge, payload)}
-    with pytest.raises(ToolError, match="failed authentication"):
-        bridge._verify_response(frame, TOKEN.encode("utf-8"), CHALLENGE)
-
-
-def test_bad_challenge_sends_no_request(token_file, monkeypatch):
-    async def run():
-        received = asyncio.get_running_loop().create_future()
-
-        async def handle(reader, writer):
-            try:
-                writer.write(b'{"challenge":"too-short"}\n')
-                await writer.drain()
-                received.set_result(await reader.read())
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        async with await asyncio.start_server(handle, bridge.HOST, 0) as server:
-            monkeypatch.setattr(bridge, "PORT", server.sockets[0].getsockname()[1])
-            with pytest.raises(ToolError, match="invalid authentication challenge"):
-                await bridge.vpn_status()
-            assert await received == b""
-
-    asyncio.run(asyncio.wait_for(run(), timeout=5))
-
-
-def test_socket_unavailable(token_file, monkeypatch):
-    async def exchange(_payload, _key):
-        raise ConnectionRefusedError(TOKEN)
-
-    monkeypatch.setattr(bridge, "_exchange", exchange)
-    with pytest.raises(ToolError, match="Could not communicate") as exc:
-        asyncio.run(bridge.vpn_status())
-    assert TOKEN not in str(exc.value)
-
-
-def test_socket_timeout(token_file, monkeypatch):
-    async def exchange(_payload, _key):
-        await asyncio.Future()
-
-    monkeypatch.setattr(bridge, "_exchange", exchange)
-    monkeypatch.setattr(bridge, "TIMEOUT_SECONDS", 0.01)
-    with pytest.raises(ToolError, match="timed out"):
-        asyncio.run(bridge.vpn_status())
-
-
-@pytest.mark.parametrize(("state", "error"), [
-    ("unset", bridge.TOKEN_FILE_ENV),
-    ("missing", "Could not read"),
-    ("blank", "one nonempty token"),
-    ("multiline", "one nonempty token"),
-])
-def test_unusable_token(token_file, monkeypatch, state, error):
-    if state == "unset":
-        monkeypatch.delenv(bridge.TOKEN_FILE_ENV)
-    elif state == "missing":
-        token_file.unlink()
-    else:
-        token_file.write_text("\n" if state == "blank" else "first\nsecond\n", encoding="utf-8")
-
-    async def exchange(_payload, _key):
-        pytest.fail("No socket should open without a token")
-
-    monkeypatch.setattr(bridge, "_exchange", exchange)
-    with pytest.raises(ToolError, match=error):
-        asyncio.run(bridge.vpn_status())
-
-
-def test_custom_port(monkeypatch):
-    monkeypatch.setenv(bridge.PORT_ENV, "45678")
-    assert bridge._configured_port() == 45678
+def test_default_port(monkeypatch):
+    monkeypatch.delenv(bridge.PORT_ENV, raising=False)
+    assert bridge._configured_port() == 38647
 
 
 @pytest.mark.parametrize("port", ["", "1023", "65536", "1e4", " 38647"])
-def test_invalid_custom_port(monkeypatch, port):
+def test_invalid_port(monkeypatch, port):
     monkeypatch.setenv(bridge.PORT_ENV, port)
-    with pytest.raises(bridge.ToolError, match="between 1024 and 65535"):
+    with pytest.raises(ValueError, match=bridge.PORT_ENV):
         bridge._configured_port()
+
+
+@pytest.mark.parametrize("contents", ["", "one\ntwo\n", "embedded space", "non-ascii-ş"])
+def test_invalid_token(token_file: Path, contents):
+    token_file.write_text(contents, encoding="utf-8")
+    with pytest.raises(ValueError, match="valid Bearer token"):
+        bridge._read_token()
+
+
+def test_missing_token_file(token_file):
+    token_file.unlink()
+    with pytest.raises(ValueError, match="Could not read"):
+        bridge._read_token()
+
+
+def test_unset_token_file(monkeypatch):
+    monkeypatch.delenv(bridge.TOKEN_FILE_ENV, raising=False)
+    with pytest.raises(ValueError, match=bridge.TOKEN_FILE_ENV):
+        bridge._read_token()
+
+
+def test_upstream_failure_is_sanitized_and_not_retried(token_file, monkeypatch):
+    calls = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(405)
+        body = json.loads(request.content)
+        method = body["method"]
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        reply = {"jsonrpc": "2.0", "id": body["id"]}
+        if method == "initialize":
+            reply["result"] = {
+                "protocolVersion": LEGACY_PROTOCOL,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-android", "version": "1"},
+            }
+        else:
+            assert method == "tools/call"
+            calls.append(body["params"]["name"])
+            reply["error"] = {"code": -32603, "message": f"Internal error: {TOKEN}"}
+        return httpx.Response(200, json=reply)
+
+    def client_factory(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(bridge, "httpx", SimpleNamespace(AsyncClient=client_factory))
+    with pytest.raises(RuntimeError, match="Android MCP request failed") as exc:
+        asyncio.run(asyncio.wait_for(bridge.call_tool("vpn_connect", {}), timeout=5))
+    assert TOKEN not in str(exc.value)
+    assert calls == ["vpn_connect"]

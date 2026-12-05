@@ -36,25 +36,18 @@ import com.protonvpn.android.redesign.vpn.ConnectIntent
 import com.protonvpn.android.redesign.vpn.ui.ConnectIntentAvailability
 import com.protonvpn.android.servers.Server
 import com.protonvpn.android.servers.ServerManager2
+import com.protonvpn.android.settings.data.CurrentUserLocalSettingsManager
 import com.protonvpn.android.settings.data.EffectiveCurrentUserSettings
+import com.protonvpn.android.settings.data.SplitTunnelingMode
 import com.protonvpn.android.vpn.ConnectTrigger
 import com.protonvpn.android.vpn.DisconnectTrigger
 import com.protonvpn.android.vpn.ProtocolSelection
 import com.protonvpn.android.vpn.VpnConnectionManager
 import com.protonvpn.android.vpn.VpnStatusProviderUI
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.io.BufferedReader
 import java.io.IOException
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
-import java.util.concurrent.atomic.AtomicReference
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -62,12 +55,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -83,6 +78,7 @@ class McpBridge @Inject constructor(
     private val servers: ServerManager2,
     private val currentUser: CurrentUser,
     private val settings: EffectiveCurrentUserSettings,
+    private val localSettings: CurrentUserLocalSettingsManager,
     private val availability: GetIntentAvailability,
     private val smartProtocols: GetSmartProtocols,
     private val appConfig: AppConfig,
@@ -94,51 +90,32 @@ class McpBridge @Inject constructor(
         class Running(val port: Int, val token: String) : State
     }
 
-    private class Session(val listener: ServerSocket) {
-        val client = AtomicReference<Socket?>(null)
+    private class Session(val server: McpHttpServer) {
         var worker: Job? = null
-
-        fun close() {
-            runCatching { listener.close() }
-            runCatching { client.getAndSet(null)?.close() }
-        }
     }
 
     private var session: Session? = null
+    private val controls = Mutex()
     private val mutableState = MutableStateFlow<State>(State.Off)
-    val state = mutableState.asStateFlow()
+    val state: StateFlow<State> = mutableState.asStateFlow()
 
-    // Called only from the main thread. The active session is not tied to the settings Activity.
     fun start(port: Int) {
         if (session != null || port !in 1024..65535) return
-        val token = randomChallenge()
-        val active = Session(ServerSocket())
+        val token = randomToken()
+        val active = Session(McpHttpServer(port, token, ::handle, vpnStatus.uiStatus.map(::statusData)))
         session = active
         mutableState.value = State.Starting
         active.worker = mainScope.launch(Dispatchers.IO) {
             try {
-                active.listener.reuseAddress = true
-                val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
-                active.listener.bind(InetSocketAddress(address, port), 4)
-                withContext(Dispatchers.Main.immediate) {
-                    if (session === active) mutableState.value = State.Running(port, token)
-                }
-                while (currentCoroutineContext().isActive) {
-                    active.listener.accept().use { client ->
-                        active.client.set(client)
-                        try {
-                            if (currentCoroutineContext().isActive) exchange(client, token)
-                        } catch (_: IOException) {
-                            // A disconnected or malformed client cannot stop the listener.
-                        } finally {
-                            active.client.compareAndSet(client, null)
-                        }
+                active.server.run {
+                    mainScope.launch {
+                        if (session === active) mutableState.value = State.Running(port, token)
                     }
                 }
             } catch (_: IOException) {
-                // A bind/accept failure is reported below; stop also releases accept().
+                // Startup or accept failure is reflected in the state below.
             } finally {
-                active.close()
+                active.server.close()
                 mainScope.launch {
                     if (session === active) {
                         session = null
@@ -153,7 +130,7 @@ class McpBridge @Inject constructor(
         val previous = session
         session = null
         previous?.worker?.cancel()
-        previous?.close()
+        previous?.server?.close()
         mutableState.value = State.Off
     }
 
@@ -162,34 +139,14 @@ class McpBridge @Inject constructor(
         start(port)
     }
 
-    private suspend fun exchange(client: Socket, token: String) {
-        client.soTimeout = 2000
-        val challenge = randomChallenge()
-        val output = client.getOutputStream()
-        output.write((JSONObject().put("challenge", challenge).toString() + "\n").toByteArray())
-        val line = client.getInputStream().bufferedReader(Charsets.UTF_8).readRequest()
-        val payload = handle(line, token, challenge).toString()
-        val response = JSONObject().put("payload", payload)
-            .put("mac", authenticate(token, "response", challenge, payload))
-        output.write((response.toString() + "\n").toByteArray())
-    }
-
-    private suspend fun handle(line: String, token: String, challenge: String): JSONObject = try {
-        val envelope = JSONObject(line)
-        val payload = envelope.getString("payload")
-        val candidate = envelope.getString("mac")
-        val expected = authenticate(token, "request", challenge, payload)
-        if (!MessageDigest.isEqual(expected.toByteArray(), candidate.toByteArray())) {
-            failure("unauthorized")
-        } else {
-            val request = JSONObject(payload)
-            val data = withTimeout(7000) {
-                withContext(Dispatchers.Main.immediate) {
-                    dispatch(request.getString("action"), request.getJSONObject("args"))
-                }
+    private suspend fun handle(action: String, args: JSONObject): JSONObject = try {
+        val data = withTimeout(8000) {
+            withContext(Dispatchers.Main.immediate) {
+                if (action in MUTATIONS) controls.withLock { dispatch(action, args) }
+                else dispatch(action, args)
             }
-            JSONObject().put("ok", true).put("data", data)
         }
+        JSONObject().put("ok", true).put("data", data)
     } catch (_: TimeoutCancellationException) {
         failure("request_timed_out")
     } catch (_: JSONException) {
@@ -203,12 +160,12 @@ class McpBridge @Inject constructor(
     }
 
     private suspend fun dispatch(action: String, args: JSONObject): JSONObject = when (action) {
-        "status" -> vpnStatus.uiStatus.value.let { status ->
-            JSONObject().put("state", status.state.name.lowercase(Locale.ROOT))
-                .put("server", status.server?.let(::serverData) ?: JSONObject.NULL)
-                .put("protocol", status.connectionParams?.protocolSelection?.apiName ?: JSONObject.NULL)
-        }
+        "status" -> statusData(vpnStatus.uiStatus.value)
         "list_servers" -> listServers(args)
+        "list_countries" -> listCountries()
+        "protocols" -> protocols()
+        "set_protocol" -> setProtocol(args)
+        "set_split_tunneling" -> setSplitTunneling(args)
         "connect" -> connect(args)
         "disconnect" -> {
             connection.disconnect(DisconnectTrigger.QuickConnect("MCP"))
@@ -219,15 +176,70 @@ class McpBridge @Inject constructor(
                 "split_tunneling", JSONObject()
                     .put("enabled", effective.splitTunneling.isEnabled)
                     .put("mode", effective.splitTunneling.mode.name.lowercase(Locale.ROOT))
+                    .put("available", currentUser.vpnUser()?.isUserPlusOrAbove == true)
+                    .put("app_count", effective.splitTunneling.currentModeApps().size)
+                    .put("ip_count", effective.splitTunneling.currentModeIps().size)
             )
         }
         else -> throw RequestError("unknown_action")
     }
 
+    private fun statusData(status: VpnStatusProviderUI.Status): JSONObject =
+        JSONObject().put("state", status.state.name.lowercase(Locale.ROOT))
+            .put("server", status.server?.let(::serverData) ?: JSONObject.NULL)
+            .put("protocol", status.connectionParams?.protocolSelection?.apiName ?: JSONObject.NULL)
+
+    private suspend fun listCountries(): JSONObject {
+        val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
+        val countries = servers.getVpnCountries().mapNotNull { country ->
+            val count = country.serverList.count { it.online && user.hasAccessToServer(it) }
+            if (count == 0) null else JSONObject().put("country", CountryId(country.flag).countryCode)
+                .put("name", country.countryName).put("server_count", count)
+        }
+        return JSONObject().put("countries", JSONArray(countries))
+    }
+
+    private suspend fun protocols(): JSONObject {
+        val flags = appConfig.getFeatureFlags()
+        val available = PROTOCOLS.filterValues { it.isSupported(flags) }.keys.toList()
+        return JSONObject().put("available", JSONArray(available)).put("configured", settings.protocol.first().apiName)
+    }
+
+    private suspend fun setProtocol(args: JSONObject): JSONObject {
+        currentUser.vpnUser() ?: throw RequestError("sign_in_required")
+        val requested = args.optionalString("protocol") ?: throw RequestError("protocol_required")
+        localSettings.updateProtocol(selectProtocol(requested))
+        return JSONObject().put("saved", true).put("protocol", requested).put("applies_on_next_connection", true)
+    }
+
+    private suspend fun setSplitTunneling(args: JSONObject): JSONObject {
+        val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
+        if (!user.isUserPlusOrAbove) throw RequestError("split_tunneling_unavailable_on_plan")
+        val enabled = if (args.has("enabled")) args.opt("enabled") as? Boolean
+            ?: throw RequestError("invalid_enabled") else null
+        val mode = when (args.optionalString("mode")) {
+            null -> null
+            "include_only" -> SplitTunnelingMode.INCLUDE_ONLY
+            "exclude_only" -> SplitTunnelingMode.EXCLUDE_ONLY
+            else -> throw RequestError("invalid_mode")
+        }
+        if (enabled == null && mode == null) throw RequestError("no_changes_requested")
+        localSettings.updateSplitTunnelSettings { old ->
+            old.copy(isEnabled = enabled ?: old.isEnabled, mode = mode ?: old.mode)
+        }
+        return JSONObject().put("saved", true).put("applies_on_next_connection", true)
+    }
+
+    private suspend fun selectProtocol(name: String): ProtocolSelection {
+        val protocol = PROTOCOLS[name] ?: throw RequestError("invalid_protocol")
+        if (!protocol.isSupported(appConfig.getFeatureFlags())) throw RequestError("protocol_unavailable")
+        return protocol
+    }
+
     private suspend fun listServers(args: JSONObject): JSONObject {
         val country = args.country() ?: throw RequestError("country_required")
-        val limit = args.opt("limit") as? Int ?: throw RequestError("invalid_page")
-        val offset = args.opt("offset") as? Int ?: throw RequestError("invalid_page")
+        val limit = if (args.has("limit")) args.opt("limit") as? Int ?: throw RequestError("invalid_page") else 30
+        val offset = if (args.has("offset")) args.opt("offset") as? Int ?: throw RequestError("invalid_page") else 0
         if (limit !in 1..100 || offset < 0) throw RequestError("invalid_page")
         val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
         val matching = servers.getVpnExitCountry(country.countryCode, false)?.serverList.orEmpty()
@@ -244,17 +256,7 @@ class McpBridge @Inject constructor(
         val serverId = args.optionalString("server_id")
         if (country != null && serverId != null) throw RequestError("choose_country_or_server")
         val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
-        val protocol = when (args.optionalString("protocol")) {
-            null -> null
-            "smart" -> ProtocolSelection.SMART
-            "wireguard-udp" -> ProtocolSelection(VpnProtocol.WireGuard, TransmissionProtocol.UDP)
-            "wireguard-tcp" -> ProtocolSelection(VpnProtocol.WireGuard, TransmissionProtocol.TCP)
-            "stealth" -> ProtocolSelection.STEALTH
-            else -> throw RequestError("invalid_protocol")
-        }
-        if (protocol != null && !protocol.isSupported(appConfig.getFeatureFlags())) {
-            throw RequestError("protocol_unavailable")
-        }
+        val protocol = args.optionalString("protocol")?.let { selectProtocol(it) }
         val overrides = protocol?.let { SettingsOverrides(it.toData(), null, null, null, null, null) }
         val target = if (serverId != null) {
             val server = servers.getServerById(serverId) ?: throw RequestError("server_not_found")
@@ -277,26 +279,16 @@ class McpBridge @Inject constructor(
     private class RequestError(message: String) : Exception(message)
 
     private companion object {
-        fun randomChallenge(): String = ByteArray(24).also(SecureRandom()::nextBytes)
+        val MUTATIONS = setOf("connect", "disconnect", "set_protocol", "set_split_tunneling")
+        val PROTOCOLS = mapOf(
+            "smart" to ProtocolSelection.SMART,
+            "wireguard-udp" to ProtocolSelection(VpnProtocol.WireGuard, TransmissionProtocol.UDP),
+            "wireguard-tcp" to ProtocolSelection(VpnProtocol.WireGuard, TransmissionProtocol.TCP),
+            "stealth" to ProtocolSelection.STEALTH,
+        )
+
+        fun randomToken(): String = ByteArray(32).also(SecureRandom()::nextBytes)
             .let { Base64.encodeToString(it, Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE) }
-
-        fun authenticate(token: String, direction: String, challenge: String, payload: String): String {
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(token.toByteArray(), "HmacSHA256"))
-            return mac.doFinal("$direction:$challenge:$payload".toByteArray())
-                .joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xff) }
-        }
-
-        fun BufferedReader.readRequest(): String = buildString {
-            val deadline = System.nanoTime() + 2_000_000_000L
-            while (length < 4096 && System.nanoTime() < deadline) {
-                val char = read()
-                if (char == '\n'.code) return@buildString
-                if (char == -1) throw IOException("incomplete request")
-                append(char.toChar())
-            }
-            throw IOException("request limit exceeded")
-        }
 
         fun JSONObject.optionalString(key: String): String? = if (!has(key)) null else
             (opt(key) as? String)?.takeIf { it.isNotBlank() && it.length <= 128 }

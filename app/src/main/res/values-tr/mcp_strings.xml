@@ -1,6 +1,6 @@
 <resources>
     <string name="mcp_settings_title">MCP ayarları</string>
-    <string name="mcp_help">Yerel bir ajanın Proton VPN’i kontrol etmesine izin ver. Bu ekrandan çıkınca sunucu açık kalır; uygulama süreci kapanınca durur.</string>
+    <string name="mcp_help">Bu cihazdaki bir ajanın Proton VPN’i kontrol etmesi için yerel bir HTTP MCP sunucusu başlat. Bu ekrandan çıkınca sunucu çalışmaya devam eder. Android uygulamayı durdurursa sunucu kendiliğinden yeniden başlamaz.</string>
     <string name="mcp_off">Sunucu kapalı</string>
     <string name="mcp_starting">Sunucu başlatılıyor…</string>
     <string name="mcp_running">Sunucu bu cihazda çalışıyor</string>
@@ -9,10 +9,17 @@
     <string name="mcp_port_range">1024 ile 65535 arasında bir port gir.</string>
     <string name="mcp_start">Sunucuyu başlat</string>
     <string name="mcp_stop">Sunucuyu durdur</string>
-    <string name="mcp_address">Sunucu adresi: %1$s</string>
-    <string name="mcp_copy_address">Sunucu adresini kopyala</string>
+    <string name="mcp_address">MCP URL’si: %1$s</string>
+    <string name="mcp_copy_address">MCP URL’sini kopyala</string>
     <string name="mcp_copy_token">Erişim token’ını kopyala</string>
     <string name="mcp_rotate_token">Yeni token oluştur</string>
     <string name="mcp_copied">Kopyalandı</string>
-    <string name="mcp_adapter_hint">Bu adres Proton VPN stdio adaptörü içindir; HTTP MCP adresi değildir. Token’ı gizli tut. Yeni token oluşturmak eskisini geçersiz kılar.</string>
+    <string name="mcp_token_hint">Erişim token’ını gizli tut. Yeni bir token oluşturduğunda eskisi geçersiz olur.</string>
+    <string name="mcp_notification_title">Proton VPN MCP</string>
+    <string name="mcp_notification_text">Yerel MCP hizmeti etkin.</string>
+    <string name="mcp_notification_hint">Bildirimler kapalıysa Android, MCP bildirimini gizleyebilir. Sunucuyu bu ekrandan durdurabilirsin.</string>
+    <string name="mcp_notification_settings">Android bildirim ayarları</string>
+    <string name="mcp_battery_settings">Android pil optimizasyonu ayarları</string>
+    <string name="mcp_system_settings_unavailable">Bu Android ayar ekranı kullanılamıyor.</string>
+    <string name="mcp_service_command_failed">Android, MCP hizmetini güncelleyemedi. Bu ekrandan yeniden dene.</string>
 </resources>

@@ -32,6 +32,10 @@ Copyright (c) 2019 Proton AG
 To complete a release build signing keys need to be provided:
 - `./gradlew assembleProductionVanillaOpenSourceRelease -PkeyStoreFilePath=<keystore> -PkeyStoreKeyAlias=<alias> -PkeyStorePassword=<pass> -PkeyStoreKeyPassword=<key-pass>`
 
+## Local MCP (fork)
+
+See the [Android MCP setup and tools](docs/MCP_ANDROID.md).
+
 ## Code style
 Project uses agreed code style ProtonStyle.xml for java. Import it in Android studio via ```File>>Settings>>Editor>>Code style>>Import Scheme```
 For kotlin's code style we use ktlint with default rules

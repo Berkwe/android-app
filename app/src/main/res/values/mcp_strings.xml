@@ -1,6 +1,6 @@
 <resources>
     <string name="mcp_settings_title">MCP settings</string>
-    <string name="mcp_help">Allow a local agent to control Proton VPN. The server stays on when you leave this screen and stops when the app process ends.</string>
+    <string name="mcp_help">Start a local HTTP MCP server to allow an agent on this device to control Proton VPN. The server stays active when you leave this screen and does not restart if Android stops the app.</string>
     <string name="mcp_off">Server off</string>
     <string name="mcp_starting">Starting server…</string>
     <string name="mcp_running">Server running on this device</string>
@@ -9,10 +9,17 @@
     <string name="mcp_port_range">Enter a port between 1024 and 65535.</string>
     <string name="mcp_start">Start server</string>
     <string name="mcp_stop">Stop server</string>
-    <string name="mcp_address">Server address: %1$s</string>
-    <string name="mcp_copy_address">Copy server address</string>
+    <string name="mcp_address">MCP URL: %1$s</string>
+    <string name="mcp_copy_address">Copy MCP URL</string>
     <string name="mcp_copy_token">Copy access token</string>
     <string name="mcp_rotate_token">Generate new token</string>
     <string name="mcp_copied">Copied</string>
-    <string name="mcp_adapter_hint">This address is for the Proton VPN stdio adapter, not an HTTP MCP URL. Keep the token private. A new token invalidates the old one.</string>
+    <string name="mcp_token_hint">Keep the access token private. Generating a new token invalidates the old one.</string>
+    <string name="mcp_notification_title">Proton VPN MCP</string>
+    <string name="mcp_notification_text">The local MCP service is active.</string>
+    <string name="mcp_notification_hint">Android may hide the MCP notification if notifications are disabled. You can always stop the server from this screen.</string>
+    <string name="mcp_notification_settings">Android notification settings</string>
+    <string name="mcp_battery_settings">Android battery optimization settings</string>
+    <string name="mcp_system_settings_unavailable">This Android settings screen is unavailable.</string>
+    <string name="mcp_service_command_failed">Android could not update the MCP service. Try again from this screen.</string>
 </resources>

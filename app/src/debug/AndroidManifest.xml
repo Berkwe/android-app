@@ -1,8 +1,0 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application>
-        <activity
-            android:name="com.protonvpn.android.mcp.McpBridgeActivity"
-            android:exported="false"
-            android:label="@string/mcp_settings_title" />
-    </application>
-</manifest>

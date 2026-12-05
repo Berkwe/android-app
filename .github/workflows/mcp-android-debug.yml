@@ -1,4 +1,4 @@
-name: Proton VPN MCP Android debug
+name: Proton VPN MCP Android APKs
 
 on:
   push:
@@ -15,7 +15,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      APK_APP_ID: ch.protonvpn.android.mcp
+      OVERRIDE_VERSION_NAME: '5.22.3.0'
+      APK_VERIFY_BUILD_TOOLS: '36.0.0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,17 +41,56 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Install Android build dependencies
         run: |
-          sdkmanager 'platforms;android-36' 'ndk;28.1.13356709' 'cmake;3.22.1'
+          sdkmanager 'platforms;android-36' 'ndk;28.1.13356709' 'cmake;3.22.1' "build-tools;$APK_VERIFY_BUILD_TOOLS"
           sudo apt-get update -qq
           sudo apt-get install -y swig
-      - name: Build debug APK
-        env:
-          OVERRIDE_VERSION_NAME: "5.22.3.0"
-        # Proton's include-core-build plugin must use its public GitHub repo, not internal GitLab.
-        run: env -u CI ./gradlew --no-daemon :app:assembleProductionVanillaOpenSourceDebug -PappId=ch.protonvpn.android.mcp -PnoLeakCanary
+      - name: Build debug APK and test MCP HTTP server
+        # Unset CI so include-core-build uses public GitHub, not internal GitLab.
+        run: |
+          env -u CI -u DEBUG_KEYSTORE_FILE ./gradlew --no-daemon -PappId="$APK_APP_ID" -PnoLeakCanary \
+            :app:assembleProductionVanillaOpenSourceDebug \
+            :app:testProductionVanillaOpenSourceDebugUnitTest --tests 'com.protonvpn.app.mcp.McpHttpServerTests'
+      - name: Build optimized release APK (runner debug key; no release secrets)
+        # Both build types use signingConfigs.debug. This is not a distribution signing identity.
+        run: |
+          env -u CI -u DEBUG_KEYSTORE_FILE ./gradlew --no-daemon -PappId="$APK_APP_ID" -PnoLeakCanary \
+            :app:assembleProductionVanillaOpenSourceRelease
+      - name: Verify and stage both APKs
+        shell: bash
+        run: |
+          shopt -s globstar nullglob
+          build_tools="$ANDROID_HOME/build-tools/$APK_VERIFY_BUILD_TOOLS"
+          mkdir -p ci-apks
+          for variant in debug release; do
+            apks=(app/build/outputs/apk/**/"$variant"/*.apk)
+            if (( ${#apks[@]} != 1 )); then
+              echo "Expected exactly one $variant APK; found ${#apks[@]}" >&2
+              exit 1
+            fi
+            apk="${apks[0]}"
+            "$build_tools/apksigner" verify --print-certs "$apk"
+            badging=$("$build_tools/aapt2" dump badging "$apk")
+            grep -F "package: name='$APK_APP_ID' " <<< "$badging" | grep -F " versionName='$OVERRIDE_VERSION_NAME'"
+            if [[ "$variant" == debug ]]; then
+              grep -Fx 'application-debuggable' <<< "$badging"
+            elif grep -Fxq 'application-debuggable' <<< "$badging"; then
+              echo 'Release APK must not be debuggable' >&2
+              exit 1
+            fi
+            manifest=$("$build_tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+            grep -F 'mcp.McpBridgeActivity' <<< "$manifest"
+            grep -F 'mcp.McpForegroundService' <<< "$manifest"
+            cp "$apk" "ci-apks/proton-vpn-mcp-android-$variant.apk"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: proton-vpn-mcp-android-debug
-          path: app/build/outputs/apk/**/*.apk
+          path: ci-apks/proton-vpn-mcp-android-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proton-vpn-mcp-android-release
+          path: ci-apks/proton-vpn-mcp-android-release.apk
           if-no-files-found: error
           retention-days: 14
