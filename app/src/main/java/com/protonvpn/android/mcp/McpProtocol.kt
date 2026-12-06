@@ -223,7 +223,10 @@ internal class McpProtocol(
         val name = "vpn_$action"
 
         fun accepts(args: JSONObject): Boolean = required.all(args::has) &&
-            args.keys().asSequence().all { fields[it]?.accepts(args.opt(it)) == true } && constraint(args)
+            args.keys().asSequence().all { rawKey ->
+                val key = rawKey as? String ?: return@all false
+                fields[key]?.accepts(args.opt(key)) == true
+            } && constraint(args)
 
         fun metadata(): JSONObject {
             val properties = JSONObject()
