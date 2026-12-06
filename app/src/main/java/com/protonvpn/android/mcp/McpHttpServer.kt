@@ -44,9 +44,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -281,8 +281,10 @@ class McpHttpServer(
         val updates = Channel<Unit>(Channel.CONFLATED)
         val watcher = launch {
             // A fresh stream can invalidate a subscribed cache, but there is no event replay.
-            status.map { it.toString() }.distinctUntilChanged().conflate().collect {
-                if (session.subscribed) updates.trySend(Unit)
+            status.combine(session.subscribed) { snapshot, subscribed ->
+                if (subscribed) snapshot.toString() else null
+            }.distinctUntilChanged().conflate().collect {
+                if (it != null) updates.trySend(Unit)
             }
         }
         try {
@@ -291,7 +293,7 @@ class McpHttpServer(
                     val update = withTimeoutOrNull(HEARTBEAT_MS) { updates.receive() }
                     if (update == null) {
                         output.sendSse(": keepalive\n\n")
-                    } else if (session.initialized && session.subscribed) {
+                    } else if (session.initialized && session.subscribed.value) {
                         output.sendSse("event: message\ndata: $STATUS_UPDATED\n\n")
                         delay(MIN_UPDATE_INTERVAL_MS)
                     }

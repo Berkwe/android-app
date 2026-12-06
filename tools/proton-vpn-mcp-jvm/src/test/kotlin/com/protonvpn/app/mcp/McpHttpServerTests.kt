@@ -125,6 +125,18 @@ class McpHttpServerTests {
         assertTrue(calls.isEmpty())
     }
 
+    @Test
+    fun `subscription established after SSE opens invalidates current snapshot`() = withServer { endpoint, _ ->
+        val uri = "protonvpn://status"
+        endpoint.initialize()
+        endpoint.subscribe { read ->
+            endpoint.post("resources/subscribe", id = 2, params = JSONObject().put("uri", uri)).rpcResult(2)
+            val update = read()
+            assertEquals("notifications/resources/updated", update.getString("method"))
+            assertEquals(uri, update.getJSONObject("params").getString("uri"))
+        }
+    }
+
     private fun assertToolPayload(payload: JSONObject) {
         assertEquals("CH", payload.getString("country"))
     }

@@ -29,17 +29,23 @@ access to the tools below. Do not port-forward to an untrusted network.
 | `vpn_list_servers` | Online, plan-accessible servers for a country code; use `limit` and `offset`. |
 | `vpn_connect` | Fastest by default, or choose `country` **or** `server_id`; optionally override `protocol` for this connection. Also changes server from an active tunnel. |
 | `vpn_disconnect` | Request disconnection, without disabling the MCP server. |
+| `vpn_get_operation` | Look up an operation ID returned by connect/disconnect, including requested vs observed outcome. |
 | `vpn_protocols` | Available presets and the current configured protocol. |
 | `vpn_settings` | Effective protocol and split tunneling settings, availability and rule counts. |
 | `vpn_set_protocol` | Persist a protocol preset for the next connection; does not deliberately restart an active tunnel. |
 | `vpn_set_split_tunneling` | Change enabled/mode (`include_only`, `exclude_only`) using the current rules, when the plan allows it; does not deliberately restart the tunnel. |
 
+| `vpn_list_split_rules` | List saved `app` or `ip` rules for an explicit mode (`include_only` or `exclude_only`). |
+| `vpn_add_split_rules` | Add package IDs, literal IP addresses, or CIDR ranges to one rule list. |
+| `vpn_remove_split_rules` | Remove exact saved rules without changing the other lists. |
+
+For example, `vpn_add_split_rules` with `{"mode":"exclude_only","kind":"app","rules":["com.example.browser"]}` updates only the exclude-app list. Use `kind: "ip"` for literal addresses and CIDRs. Rule editing does not select a mode, enable split tunneling, or reconnect. Never assume real per-app routing until the next connection and a device test.
+
 Connection-changing calls acknowledge that the request was handed off, not that
-it completed. Use the actual state before interpreting the result or retrying.
+it completed, and return an `operation_id`. Query `vpn_get_operation` or watch `recent_operation` in the status resource. Operations can finish as `succeeded`, `mismatch`, `failed`, `timed_out`, or `superseded`; before that they are `pending`. A timeout does not cancel the underlying VPN operation. The latest 32 are held in memory. Use the actual state before retrying.
 Exact-server selection is not a pin; Proton's normal fallback rules can still
 pick another server. No account, subscription, or Android VPN permissions are
-bypassed. Split-tunnel rule editing and verification of per-app routing are not
-provided. Available presets come from Proton feature flags.
+bypassed. The native split-tunnel backend routes by Android app and IP/CIDR; it does not support TCP/UDP port rules. An IP CIDR such as `2001:db8::/32` is not a port rule. Available protocol presets come from Proton feature flags. There is no custom SNI setting: the shipped backend uses the Proton endpoint's server name. Merely substituting a third-party hostname is not equivalent to authenticating the VPN endpoint or fronting the TLS connection.
 
 ## Background and push
 
@@ -51,7 +57,7 @@ pressure). Enable app notifications to see the ongoing notification and use
 Android's battery optimization settings only if needed on your device. The
 server does not auto-start after a reboot or request blanket Doze exemption.
 
-The status resource is `protonvpn://status`. MCP resource notifications are useful only while the client maintains a live,
+The status resource is `protonvpn://status`. Its `recent_operation` and stable `state` fields change with connection progress, including manual VPN changes. Subscribe on the same `/mcp` Streamable HTTP session; the session's authenticated GET stream receives `notifications/resources/updated` regardless of whether it was opened before or after subscribing. Read the resource after each invalidation to obtain the snapshot. Notifications are coalesced and not replayed; reconnect the GET stream when the server renews it. MCP resource notifications are useful only while the client maintains a live,
 authenticated SSE connection and supports subscription. A VPN state notification
 is not a command to start a model turn; Agora must explicitly support such a
 trigger. On reconnection, read the current state instead of assuming that no
@@ -74,7 +80,6 @@ unless you accept losing its local settings and sign-in session.
   operation ID; report target versus actual server/protocol.
 - Multiple revocable scopes or tokens: read-only connection status, connect,
   and settings administration, with optional expiry and a local audit log.
-- Split-tunnel app/IP rule edits with an explicit preview and allowlist, plus a
-  user-approved reconnect to apply changes.
+- Split-tunnel rule previews and a user-approved reconnect to apply changes.
 - Device smoke testing: stale tokens, app background/relaunch, battery saver,
   manual VPN changes, other VPN active, permission revoked, and network handoff.

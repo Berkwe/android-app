@@ -43,6 +43,7 @@ import com.protonvpn.android.vpn.ConnectTrigger
 import com.protonvpn.android.vpn.DisconnectTrigger
 import com.protonvpn.android.vpn.ProtocolSelection
 import com.protonvpn.android.vpn.VpnConnectionManager
+import com.protonvpn.android.vpn.VpnStateMonitor
 import com.protonvpn.android.vpn.VpnStatusProviderUI
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.IOException
@@ -58,8 +59,8 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -75,10 +76,12 @@ class McpBridge @Inject constructor(
     private val mainScope: CoroutineScope,
     private val connection: VpnConnectionManager,
     private val vpnStatus: VpnStatusProviderUI,
+    vpnMonitor: VpnStateMonitor,
     private val servers: ServerManager2,
     private val currentUser: CurrentUser,
     private val settings: EffectiveCurrentUserSettings,
     private val localSettings: CurrentUserLocalSettingsManager,
+    private val splitRules: McpSplitRules,
     private val availability: GetIntentAvailability,
     private val smartProtocols: GetSmartProtocols,
     private val appConfig: AppConfig,
@@ -96,13 +99,15 @@ class McpBridge @Inject constructor(
 
     private var session: Session? = null
     private val controls = Mutex()
+    private val operations = McpOperationTracker(mainScope, vpnMonitor.status, vpnMonitor.onDisconnectedByUser)
     private val mutableState = MutableStateFlow<State>(State.Off)
     val state: StateFlow<State> = mutableState.asStateFlow()
 
     fun start(port: Int) {
         if (session != null || port !in 1024..65535) return
         val token = randomToken()
-        val active = Session(McpHttpServer(port, token, ::handle, vpnStatus.uiStatus.map(::statusData)))
+        val snapshots = vpnStatus.uiStatus.combine(operations.recent, ::statusData)
+        val active = Session(McpHttpServer(port, token, ::handle, snapshots))
         session = active
         mutableState.value = State.Starting
         active.worker = mainScope.launch(Dispatchers.IO) {
@@ -151,6 +156,8 @@ class McpBridge @Inject constructor(
         failure("request_timed_out")
     } catch (_: JSONException) {
         failure("invalid_request")
+    } catch (error: SplitRuleError) {
+        failure(error.code)
     } catch (error: RequestError) {
         failure(error.message ?: "invalid_request")
     } catch (error: CancellationException) {
@@ -160,17 +167,23 @@ class McpBridge @Inject constructor(
     }
 
     private suspend fun dispatch(action: String, args: JSONObject): JSONObject = when (action) {
-        "status" -> statusData(vpnStatus.uiStatus.value)
+        "status" -> statusData(vpnStatus.uiStatus.value, operations.recent.value)
+        "get_operation" -> {
+            val id = args.optionalString("operation_id") ?: throw RequestError("operation_id_required")
+            operations.get(id)?.toJson() ?: throw RequestError("operation_not_found")
+        }
         "list_servers" -> listServers(args)
         "list_countries" -> listCountries()
         "protocols" -> protocols()
         "set_protocol" -> setProtocol(args)
         "set_split_tunneling" -> setSplitTunneling(args)
+        "list_split_rules" -> splitRules.list(args)
+        "add_split_rules" -> splitRules.add(args)
+        "remove_split_rules" -> splitRules.remove(args)
         "connect" -> connect(args)
-        "disconnect" -> {
+        "disconnect" -> accepted(operations.submit(request = null) {
             connection.disconnect(DisconnectTrigger.QuickConnect("MCP"))
-            JSONObject().put("accepted", true)
-        }
+        })
         "settings" -> settings.effectiveSettings.first().let { effective ->
             JSONObject().put("protocol", effective.protocol.apiName).put(
                 "split_tunneling", JSONObject()
@@ -184,10 +197,14 @@ class McpBridge @Inject constructor(
         else -> throw RequestError("unknown_action")
     }
 
-    private fun statusData(status: VpnStatusProviderUI.Status): JSONObject =
-        JSONObject().put("state", status.state.name.lowercase(Locale.ROOT))
+    private fun statusData(
+        status: VpnStatusProviderUI.Status,
+        recent: McpOperationTracker.Operation?,
+    ): JSONObject =
+        JSONObject().put("state", status.state.mcpName())
             .put("server", status.server?.let(::serverData) ?: JSONObject.NULL)
             .put("protocol", status.connectionParams?.protocolSelection?.apiName ?: JSONObject.NULL)
+            .put("recent_operation", recent?.toJson() ?: JSONObject.NULL)
 
     private suspend fun listCountries(): JSONObject {
         val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
@@ -256,7 +273,8 @@ class McpBridge @Inject constructor(
         val serverId = args.optionalString("server_id")
         if (country != null && serverId != null) throw RequestError("choose_country_or_server")
         val user = currentUser.vpnUser() ?: throw RequestError("sign_in_required")
-        val protocol = args.optionalString("protocol")?.let { selectProtocol(it) }
+        val protocolName = args.optionalString("protocol")
+        val protocol = protocolName?.let { selectProtocol(it) }
         val overrides = protocol?.let { SettingsOverrides(it.toData(), null, null, null, null, null) }
         val target = if (serverId != null) {
             val server = servers.getServerById(serverId) ?: throw RequestError("server_not_found")
@@ -272,14 +290,18 @@ class McpBridge @Inject constructor(
             throw RequestError("target_${available.name.lowercase(Locale.ROOT)}")
         }
         if (VpnService.prepare(context) != null) throw RequestError("vpn_permission_required")
-        connection.connectInBackground(target, ConnectTrigger.QuickConnect("MCP"))
-        return JSONObject().put("accepted", true)
+        val request = McpOperationTracker.ConnectRequest(country, serverId, protocolName, protocol)
+        return accepted(operations.submit(request) {
+            connection.connectInBackground(target, ConnectTrigger.QuickConnect("MCP"))
+        })
     }
 
     private class RequestError(message: String) : Exception(message)
 
     private companion object {
-        val MUTATIONS = setOf("connect", "disconnect", "set_protocol", "set_split_tunneling")
+        val MUTATIONS = setOf(
+            "connect", "disconnect", "set_protocol", "set_split_tunneling", "add_split_rules", "remove_split_rules"
+        )
         val PROTOCOLS = mapOf(
             "smart" to ProtocolSelection.SMART,
             "wireguard-udp" to ProtocolSelection(VpnProtocol.WireGuard, TransmissionProtocol.UDP),
@@ -298,6 +320,8 @@ class McpBridge @Inject constructor(
             if (!it.matches(Regex("[A-Za-z]{2}"))) throw RequestError("invalid_country")
             CountryId(it)
         }
+
+        fun accepted(operationId: String) = JSONObject().put("accepted", true).put("operation_id", operationId)
 
         fun failure(code: String) = JSONObject().put("ok", false).put("error", code)
 

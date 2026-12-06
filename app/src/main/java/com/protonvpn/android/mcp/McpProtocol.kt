@@ -23,6 +23,7 @@ import java.io.IOException
 import java.net.Socket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONException
@@ -35,7 +36,7 @@ internal val MCP_VERSIONS = setOf(LATEST_MCP_VERSION, "2025-06-18", BATCH_MCP_VE
 
 internal class McpSession(val id: String, val version: String) {
     @Volatile var initialized = false
-    @Volatile var subscribed = false
+    val subscribed = MutableStateFlow(false)
     // Guarded by the server's lock.
     var lastUsed = System.nanoTime()
     var stream: Socket? = null
@@ -121,7 +122,7 @@ internal class McpProtocol(
                 "resources/read" -> readResource(arguments)
                 "resources/subscribe", "resources/unsubscribe" -> {
                     checkUri(arguments)
-                    session.subscribed = method == "resources/subscribe"
+                    session.subscribed.value = method == "resources/subscribe"
                     JSONObject()
                 }
                 else -> return rpcError(id, -32601, "Method not found")
@@ -256,8 +257,24 @@ internal class McpProtocol(
             it is Boolean
         }
         val MODE = choices("Which configured destinations use the VPN.", "include_only", "exclude_only")
+        val RULE_KIND = choices("Application package or numerical IP address/CIDR.", "app", "ip")
+        val RULES = Field(JSONObject().put("type", "array").put("minItems", 1).put("maxItems", 32)
+            .put("items", JSONObject().put("type", "string").put("minLength", 1).put("maxLength", 255))) {
+            it is JSONArray && it.length() in 1..32 && (0 until it.length()).all { index ->
+                val value = it.opt(index)
+                value is String && value.length in 1..255
+            }
+        }
+        val SPLIT_RULE_FIELDS = mapOf("mode" to MODE, "kind" to RULE_KIND, "rules" to RULES)
+        val SPLIT_RULE_REQUIRED = SPLIT_RULE_FIELDS.keys
+        val OPERATION_ID = Field(JSONObject().put("type", "string").put("format", "uuid")
+            .put("description", "Operation ID returned by connect or disconnect.")) {
+            it is String && it.length == 36
+        }
         val TOOLS = listOf(
-            Tool("status", "Read the current Proton VPN connection status."),
+            Tool("status", "Read current Proton VPN state and the latest MCP connection operation."),
+            Tool("get_operation", "Read the progress and observed outcome of a connection operation.",
+                mapOf("operation_id" to OPERATION_ID), required = setOf("operation_id")),
             Tool("settings", "Read the effective VPN protocol and split tunneling settings."),
             Tool("list_countries", "List countries with servers available on the signed-in plan."),
             Tool("protocols", "List available protocols and the configured protocol."),
@@ -272,6 +289,13 @@ internal class McpProtocol(
             Tool("disconnect", "Disconnect the current VPN connection.", mutates = true),
             Tool("set_protocol", "Save the default VPN protocol without reconnecting.",
                 mapOf("protocol" to PROTOCOL), required = setOf("protocol"), mutates = true),
+            Tool("list_split_rules", "List saved split-tunnel rules for a mode and kind, with pagination.",
+                mapOf("mode" to MODE, "kind" to RULE_KIND, "limit" to integer(1, 50, 30),
+                    "offset" to integer(0, Int.MAX_VALUE, 0)), required = setOf("mode", "kind")),
+            Tool("add_split_rules", "Add application packages or numerical IP/CIDR rules without reconnecting.",
+                SPLIT_RULE_FIELDS, required = SPLIT_RULE_REQUIRED, mutates = true),
+            Tool("remove_split_rules", "Remove exact saved application or IP/CIDR rules without reconnecting.",
+                SPLIT_RULE_FIELDS, required = SPLIT_RULE_REQUIRED, mutates = true),
             Tool("set_split_tunneling", "Save enabled and/or mode without reconnecting; app and IP lists are unchanged.",
                 mapOf("enabled" to ENABLED, "mode" to MODE), mutates = true) { it.length() > 0 },
         )
